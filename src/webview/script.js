@@ -1,8 +1,6 @@
 const vscode = acquireVsCodeApi();
 
 // Get handles to webview elements
-const rootNode = document.documentElement;
-
 const canvasNode = document.getElementById('canvas-area');
 const canvasContainerNode = canvasNode.parentElement;
 
@@ -27,7 +25,8 @@ let state = {
   scale: 1.0,
   width: 1,
   height: 1,
-  imageData: null,
+  rgbaData: null,
+  imageBitmap: null,
   imageType: '',
   saveFilename: '',
   isDraggingMouse: false,
@@ -55,99 +54,176 @@ const debounce = (func, delay) => {
   };
 };
 
-const clamp = (v, min, max) => {
-  return Math.min(Math.max(v, min), max);
-};
+const clamp = (v, min, max) => Math.min(Math.max(v, min), max);
 
-// Precompute sRGB-to-linear lookup table
-const srgbToLinear = new Float32Array(256);
-for (let i = 0; i < 256; i++) {
-  const v = i / 255;
-  srgbToLinear[i] = v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-}
+// Fast zero-allocation Netpbm (P1-P6) parser directly into RGBA Uint8ClampedArray
+const parseNetpbmFast = (bytes) => {
+  let pos = 0;
+  const len = bytes.length;
 
-const linearToSrgb = (linear) => {
-  const s = linear <= 0.0031308 ? 12.92 * linear : 1.055 * Math.pow(linear, 1.0 / 2.4) - 0.055;
-  return Math.max(0, Math.min(255, Math.round(s * 255)));
-};
+  const skipWhitespaceAndComments = () => {
+    while (pos < len) {
+      const b = bytes[pos];
+      if (b === 35) { // '#' comment
+        while (pos < len && bytes[pos] !== 10 && bytes[pos] !== 13) {
+          pos++;
+        }
+      } else if (b <= 32) { // whitespace
+        pos++;
+      } else {
+        break;
+      }
+    }
+  };
 
-// Cached source canvas, rebuilt when image data changes
-let sourceCanvas = null;
+  const nextToken = () => {
+    skipWhitespaceAndComments();
+    const start = pos;
+    while (pos < len && bytes[pos] > 32 && bytes[pos] !== 35) {
+      pos++;
+    }
+    return String.fromCharCode(...bytes.subarray(start, pos));
+  };
 
-const updateSourceCanvas = () => {
-  sourceCanvas = document.createElement('canvas');
-  sourceCanvas.width = state.width;
-  sourceCanvas.height = state.height;
-  const srcData = new Uint8ClampedArray(state.width * state.height * 4);
-  for (let i = 0; i < state.imageData.length; i++) {
-    const c = state.imageData[i];
-    const offset = i * 4;
-    srcData[offset] = c.r;
-    srcData[offset + 1] = c.g;
-    srcData[offset + 2] = c.b;
-    srcData[offset + 3] = 255;
+  const nextInt = () => {
+    skipWhitespaceAndComments();
+    let val = 0;
+    while (pos < len) {
+      const d = bytes[pos] - 48;
+      if (d < 0 || d > 9) break;
+      val = val * 10 + d;
+      pos++;
+    }
+    return val;
+  };
+
+  const magic = nextToken();
+  const width = nextInt();
+  const height = nextInt();
+  const isBitmap = magic === 'P1' || magic === 'P4';
+  const maxVal = isBitmap ? 1 : nextInt();
+  const scale255 = maxVal === 255 ? 1 : 255 / maxVal;
+
+  const totalPixels = width * height;
+  const rgba = new Uint8ClampedArray(totalPixels * 4);
+
+  if (magic === 'P3') {
+    for (let i = 0; i < totalPixels; i++) {
+      const o = i * 4;
+      rgba[o] = nextInt() * scale255;
+      rgba[o + 1] = nextInt() * scale255;
+      rgba[o + 2] = nextInt() * scale255;
+      rgba[o + 3] = 255;
+    }
+  } else if (magic === 'P6') {
+    pos++; // skip single delimiter byte after maxVal
+    if (maxVal <= 255) {
+      for (let i = 0; i < totalPixels; i++) {
+        const o = i * 4;
+        const s = pos + i * 3;
+        rgba[o] = bytes[s] * scale255;
+        rgba[o + 1] = bytes[s + 1] * scale255;
+        rgba[o + 2] = bytes[s + 2] * scale255;
+        rgba[o + 3] = 255;
+      }
+    } else {
+      // 16-bit big-endian P6
+      for (let i = 0; i < totalPixels; i++) {
+        const o = i * 4;
+        const s = pos + i * 6;
+        const r = (bytes[s] << 8) | bytes[s + 1];
+        const g = (bytes[s + 2] << 8) | bytes[s + 3];
+        const b = (bytes[s + 4] << 8) | bytes[s + 5];
+        rgba[o] = r * scale255;
+        rgba[o + 1] = g * scale255;
+        rgba[o + 2] = b * scale255;
+        rgba[o + 3] = 255;
+      }
+    }
+  } else if (magic === 'P2') {
+    for (let i = 0; i < totalPixels; i++) {
+      const o = i * 4;
+      const v = nextInt() * scale255;
+      rgba[o] = v;
+      rgba[o + 1] = v;
+      rgba[o + 2] = v;
+      rgba[o + 3] = 255;
+    }
+  } else if (magic === 'P5') {
+    pos++;
+    if (maxVal <= 255) {
+      for (let i = 0; i < totalPixels; i++) {
+        const o = i * 4;
+        const v = bytes[pos + i] * scale255;
+        rgba[o] = v;
+        rgba[o + 1] = v;
+        rgba[o + 2] = v;
+        rgba[o + 3] = 255;
+      }
+    } else {
+      for (let i = 0; i < totalPixels; i++) {
+        const o = i * 4;
+        const s = pos + i * 2;
+        const v = ((bytes[s] << 8) | bytes[s + 1]) * scale255;
+        rgba[o] = v;
+        rgba[o + 1] = v;
+        rgba[o + 2] = v;
+        rgba[o + 3] = 255;
+      }
+    }
+  } else if (magic === 'P1') {
+    for (let i = 0; i < totalPixels; i++) {
+      skipWhitespaceAndComments();
+      const bit = bytes[pos++] === 49 ? 0 : 255; // '1' is black in PBM
+      const o = i * 4;
+      rgba[o] = bit;
+      rgba[o + 1] = bit;
+      rgba[o + 2] = bit;
+      rgba[o + 3] = 255;
+    }
+  } else if (magic === 'P4') {
+    pos++;
+    const rowBytes = Math.ceil(width / 8);
+    for (let y = 0; y < height; y++) {
+      const rowOffset = pos + y * rowBytes;
+      for (let x = 0; x < width; x++) {
+        const byteVal = bytes[rowOffset + (x >> 3)];
+        const bit = (byteVal >> (7 - (x & 7))) & 1;
+        const v = bit ? 0 : 255;
+        const o = (y * width + x) * 4;
+        rgba[o] = v;
+        rgba[o + 1] = v;
+        rgba[o + 2] = v;
+        rgba[o + 3] = 255;
+      }
+    }
   }
-  sourceCanvas.getContext('2d').putImageData(
-    new ImageData(srcData, state.width, state.height), 0, 0
-  );
+
+  return { width, height, imgType: magic, rgba };
 };
 
-// Render the image data to the canvas
+// Render the GPU-backed ImageBitmap to the canvas
 const renderScaledImage = (targetCanvas, scale, headless) => {
-  if (!sourceCanvas) return;
+  if (!state.imageBitmap) return;
 
   const dpr = window.devicePixelRatio || 1;
   if (headless) scale = 1.0;
 
   const effectiveScale = headless ? 1.0 : scale * dpr;
-  const targetW = Math.round(state.width * effectiveScale);
-  const targetH = Math.round(state.height * effectiveScale);
+  const targetW = Math.max(1, Math.round(state.width * effectiveScale));
+  const targetH = Math.max(1, Math.round(state.height * effectiveScale));
 
   targetCanvas.width = targetW;
   targetCanvas.height = targetH;
   targetCanvas.style.width = (state.width * scale) + 'px';
   targetCanvas.style.height = (state.height * scale) + 'px';
 
-  if (effectiveScale >= 1) {
-    const ctx = targetCanvas.getContext('2d');
-    ctx.scale(effectiveScale, effectiveScale);
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(sourceCanvas, 0, 0);
-  } else {
-    // Downscaling: gamma-correct box filter in linear light
-    const outData = new Uint8ClampedArray(targetW * targetH * 4);
-    const invScale = 1.0 / effectiveScale;
-
-    for (let y = 0; y < targetH; y++) {
-      const srcY0 = Math.floor(y * invScale);
-      const srcY1 = Math.min(Math.ceil((y + 1) * invScale), state.height);
-      for (let x = 0; x < targetW; x++) {
-        const srcX0 = Math.floor(x * invScale);
-        const srcX1 = Math.min(Math.ceil((x + 1) * invScale), state.width);
-
-        let rLin = 0, gLin = 0, bLin = 0, count = 0;
-        for (let sy = srcY0; sy < srcY1; sy++) {
-          for (let sx = srcX0; sx < srcX1; sx++) {
-            const c = state.imageData[sy * state.width + sx];
-            rLin += srgbToLinear[c.r];
-            gLin += srgbToLinear[c.g];
-            bLin += srgbToLinear[c.b];
-            count++;
-          }
-        }
-
-        const offset = (y * targetW + x) * 4;
-        outData[offset] = linearToSrgb(rLin / count);
-        outData[offset + 1] = linearToSrgb(gLin / count);
-        outData[offset + 2] = linearToSrgb(bLin / count);
-        outData[offset + 3] = 255;
-      }
-    }
-
-    targetCanvas.getContext('2d').putImageData(
-      new ImageData(outData, targetW, targetH), 0, 0
-    );
-  }
+  const ctx = targetCanvas.getContext('2d');
+  ctx.setTransform(effectiveScale, 0, 0, effectiveScale, 0, 0);
+  // Crisp nearest-neighbor when zoomed in; smooth GPU filtering when zoomed out
+  ctx.imageSmoothingEnabled = effectiveScale < 1;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(state.imageBitmap, 0, 0);
 };
 
 // Apply extension settings
@@ -156,7 +232,7 @@ const applyExtensionSettings = () => {
   infoPanelNode.style.setProperty(settings.uiPosition, '20px');
 
   state.scale = settings.defaultScale;
-  if (settings.autoScalingMode) {
+  if (settings.autoScalingMode && state.width > 1) {
     const html = document.getElementsByTagName('html')[0];
     const alpha = 0.05;
     const autoScale = Math.min(html.clientWidth / state.width, html.clientHeight / state.height) * (1 - alpha);
@@ -172,8 +248,7 @@ const applyExtensionSettings = () => {
 
   if (settings.hideInfoPanel) {
     infoPanelNode.style.setProperty('display', 'none');
-  }
-  else {
+  } else {
     infoPanelNode.style.removeProperty('display');
   }
 };
@@ -200,8 +275,7 @@ const scaleImage = (factor) => {
 // Save the image
 const savePNGImage = () => {
   const saveLink = document.createElement('a');
-
-  const saveCanvas = canvasNode.cloneNode(true);
+  const saveCanvas = document.createElement('canvas');
   renderScaledImage(saveCanvas, 1.0, true);
 
   saveLink.href = saveCanvas.toDataURL();
@@ -216,7 +290,7 @@ const copyImage = () => {
       navigator.clipboard.write([
         new ClipboardItem({ 'image/png': blob })
       ]);
-    } catch (erro) {
+    } catch (error) {
       console.error(error);
     }
   });
@@ -269,118 +343,108 @@ const onMouseMove = (e) => {
     state.lastMousePos.y = e.clientY;
   }
 
-  // Update hover pixel data
+  if (!state.rgbaData) return;
+
   const boundingRect = canvasNode.getBoundingClientRect();
-  
-  const canvasSpaceX = clamp(e.clientX - boundingRect.left, 0, boundingRect.width);
-  const canvasSpaceY = clamp(e.clientY - boundingRect.top, 0, boundingRect.height);
-  
-  const imageSpaceX = Math.floor(canvasSpaceX / state.scale);
-  const imageSpaceY = Math.floor(canvasSpaceY / state.scale);
-  colorXNode.innerHTML = `X: ${imageSpaceX}`;
-  colorYNode.innerHTML = `Y: ${imageSpaceY}`;
+  const canvasSpaceX = clamp(e.clientX - boundingRect.left, 0, boundingRect.width - 1);
+  const canvasSpaceY = clamp(e.clientY - boundingRect.top, 0, boundingRect.height - 1);
 
-  const dpr = window.devicePixelRatio || 1;
-  const canvasNodeContext = canvasNode.getContext('2d');
-  const color = canvasNodeContext.getImageData(canvasSpaceX * dpr, canvasSpaceY * dpr, 1, 1);
+  const imageSpaceX = clamp(Math.floor(canvasSpaceX / state.scale), 0, state.width - 1);
+  const imageSpaceY = clamp(Math.floor(canvasSpaceY / state.scale), 0, state.height - 1);
 
-  colorRNode.innerHTML = `R: ${(color.data[0] / 255.0).toFixed(4)} (${color.data[0]})`;
-  colorGNode.innerHTML = `G: ${(color.data[1] / 255.0).toFixed(4)} (${color.data[1]})`;
-  colorBNode.innerHTML = `B: ${(color.data[2] / 255.0).toFixed(4)} (${color.data[2]})`;
-  colorBoxNode.style.backgroundColor = `rgb(${color.data[0]}, ${color.data[1]}, ${color.data[2]})`;
+  colorXNode.innerHTML = 'X: ' + imageSpaceX;
+  colorYNode.innerHTML = 'Y: ' + imageSpaceY;
+
+  const idx = (imageSpaceY * state.width + imageSpaceX) * 4;
+  const r = state.rgbaData[idx];
+  const g = state.rgbaData[idx + 1];
+  const b = state.rgbaData[idx + 2];
+
+  colorRNode.innerHTML = 'R: ' + (r / 255.0).toFixed(4) + ' (' + r + ')';
+  colorGNode.innerHTML = 'G: ' + (g / 255.0).toFixed(4) + ' (' + g + ')';
+  colorBNode.innerHTML = 'B: ' + (b / 255.0).toFixed(4) + ' (' + b + ')';
+  colorBoxNode.style.backgroundColor = 'rgb(' + r + ', ' + g + ', ' + b + ')';
 };
 
-const onMouseUp = (e) => {
+const onMouseUp = () => {
   canvasContainerNode.style.cursor = 'grab';
   state.isDraggingMouse = false;
 };
 
+const loadAndRenderFromUri = async (uri, saveFilename) => {
+  console.time('total-webview-load-and-render');
+  const sep = uri.includes('?') ? '&' : '?';
+  const response = await fetch(uri + sep + 't=' + Date.now());
+  const bytes = new Uint8Array(await response.arrayBuffer());
+
+  const parsed = parseNetpbmFast(bytes);
+  state.width = parsed.width;
+  state.height = parsed.height;
+  state.rgbaData = parsed.rgba;
+  state.imageType = parsed.imgType;
+  state.saveFilename = saveFilename;
+
+  if (state.imageBitmap) state.imageBitmap.close();
+  state.imageBitmap = await createImageBitmap(
+    new ImageData(state.rgbaData, state.width, state.height)
+  );
+
+  applyExtensionSettings();
+  renderScaledImage(canvasNode, state.scale, false);
+  updateUI();
+  console.timeEnd('total-webview-load-and-render');
+};
+
 // Register the message handler(s)
 const registerMessageHandlers = () => {
-  // Extension communication
-  window.addEventListener('message', (event) => {
+  window.addEventListener('message', async (event) => {
     const message = event.data;
-
-    // Account for requested data, as well as data pushed for webview update
     switch (message.type) {
-      case 'image-push':
-        state.width = message.payload.width;
-        state.height = message.payload.height;
-        state.imageData = message.payload.colorData;
-        state.imageType = message.payload.imageType;
-        state.saveFilename = message.payload.saveFilename;
-
-        updateSourceCanvas();
-        renderScaledImage(canvasNode, state.scale, false);
-        updateUI();
+      case 'image-uri-push':
+        await loadAndRenderFromUri(
+          message.payload.uri,
+          message.payload.saveFilename
+        );
         break;
       case 'extension-settings-push':
         settings = message.payload.settings;
-
-        // Apply before updating UI because we change the scale here
         applyExtensionSettings();
         renderScaledImage(canvasNode, state.scale, false);
-
         updateUI();
         break;
     }
   });
-
-  // Scroll wheel event
+  // Scroll wheel zoom
   window.addEventListener('wheel', debounce((e) => {
     e.preventDefault();
-    if (!e.ctrlKey) {
+    if (!e.ctrlKey || settings.hideInfoPanel) {
       return;
     }
-    else if (settings.hideInfoPanel) {
-      return;
-    }
-
     if (e.deltaY < 0) {
       scaleImage(2.0);
-    }
-    else {
+    } else {
       scaleImage(0.5);
     }
   }, 20));
-
-  // Register mouse handlers
+  // Mouse handlers
   canvasContainerNode.onmousedown = onMouseDown;
   canvasContainerNode.onmousemove = onMouseMove;
   canvasContainerNode.onmouseup = onMouseUp;
   canvasContainerNode.onmouseout = onMouseUp;
-
-  // Register panel drag handlers
+  // Panel drag handlers
   infoPanelNode.addEventListener('mousedown', onPanelMouseDown);
   window.addEventListener('mousemove', onPanelMouseMove);
   window.addEventListener('mouseup', onPanelMouseUp);
 };
-
-// Load the extension settings
-const loadExtensionSettings = async () => {
-  await vscode.postMessage({
-    type: 'extension-settings-fetch'
-  });
+const loadExtensionSettings = () => {
+  vscode.postMessage({ type: 'extension-settings-fetch' });
 };
-
-// Load the image data
 const loadImageData = () => {
-  vscode.postMessage({
-    type: 'image-fetch'
-  });
+  vscode.postMessage({ type: 'image-fetch' });
 };
-
-// Webview script initializer
-const init = async () => {
+const init = () => {
   registerMessageHandlers();
-
-  await loadImageData();
-  await loadExtensionSettings();
+  loadImageData();
+  loadExtensionSettings();
 };
-
-// Entry point
-const main = () => {
-  init();
-};
-
-main();
+init();
